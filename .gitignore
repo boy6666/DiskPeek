@@ -1,0 +1,15 @@
+# build output
+backend/web/build/
+backend/diskpeek_test.exe
+release/
+frontend/node_modules/
+frontend/dist/
+*.exe
+
+# runtime data (scan snapshot db + settings + user rules)
+backend/data/
+data/
+
+# misc
+*.ps1.bak
+node_modules/
