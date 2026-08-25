@@ -63,10 +63,13 @@ export async function loadDisks() {
 }
 
 // 选择盘:breadcrumb 回到盘根
+// 注意:后端 letter 已带冒号("C:"),不能再拼 ":\";统一剥掉尾部冒号再构造盘根路径,
+// 否则会得到 "C::\" 这种畸形路径 → 后端 ReadDir 失败 → 扫描 0 字节"秒完成" → 界面像没反应。
 export function selectDisk(disk) {
   store.currentDisk = disk
-  const path = `${disk.letter}:\\`
-  store.breadcrumb = [{ path, name: disk.label || `${disk.letter}:` }]
+  const letter = disk.letter.replace(/:+$/, '')
+  const path = `${letter}:\\`
+  store.breadcrumb = [{ path, name: disk.label || `${letter}:` }]
   loadTree(path)
 }
 
@@ -139,33 +142,44 @@ export function loadExtensions(path) {
     .catch((e) => notify(e.message))
 }
 
-// 重新扫描当前盘(或全部)
+// 拉一次扫描状态(轮询与/发起扫描后立即反馈共用)
+async function refreshScanStatus() {
+  try {
+    const st = await api.scanStatus()
+    const wasRunning = store.scanStatus && store.scanStatus.running
+    const prevScanning = store.scanning
+    store.scanStatus = st
+    store.scanning = !!(st && st.running)
+    if (prevScanning && st && !st.running) {
+      // 刚才还在扫、这轮结束了:若本次扫描是点过"扫描/重新扫描"触发的,刷新数据
+      if (store.scanTriggered) {
+        store.scanTriggered = false
+        onScanFinished()
+      }
+    } else if (wasRunning && st && !st.running && store.scanTriggered) {
+      store.scanTriggered = false
+      onScanFinished()
+    }
+  } catch (e) {
+    // 后端未就绪时忽略,不打扰用户
+  }
+}
+
+// 重新扫描当前盘(或全部);发出后立即拉一次状态,给出即时"扫描中"反馈
 export async function startScan(paths) {
   try {
     await api.scan(paths)
     store.scanTriggered = true
+    await refreshScanStatus()
   } catch (e) {
     notify(e.message)
   }
 }
 
-// 轮询扫描状态:每 2s 一次;running->false 时自动刷新数据
-export function startStatusPolling(intervalMs = 2000) {
+// 轮询扫描状态:每 1.5s 一次;running->false 时自动刷新数据
+export function startStatusPolling(intervalMs = 1500) {
   stopStatusPolling()
-  store.scanTimer = setInterval(async () => {
-    try {
-      const st = await api.scanStatus()
-      const wasRunning = store.scanStatus && store.scanStatus.running
-      store.scanStatus = st
-      store.scanning = !!(st && st.running)
-      if (wasRunning && st && !st.running && store.scanTriggered) {
-        // 扫描结束:刷新树/候选/最大文件/盘符
-        onScanFinished()
-      }
-    } catch (e) {
-      // 后端未就绪时忽略,不打扰用户
-    }
-  }, intervalMs)
+  store.scanTimer = setInterval(refreshScanStatus, intervalMs)
 }
 
 export function stopStatusPolling() {

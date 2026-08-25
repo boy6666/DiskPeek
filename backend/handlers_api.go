@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 var app = newApp()
@@ -103,6 +104,7 @@ func handleScan(w http.ResponseWriter, r *http.Request) {
 
 		sc := newScanner(app.rules)
 		sc.canceled.Store(false)
+		sc.startedAt.Store(time.Now().UnixNano())
 		app.mu.Lock()
 		app.scanners[key] = sc
 		app.mu.Unlock()
@@ -115,8 +117,11 @@ func handleScan(w http.ResponseWriter, r *http.Request) {
 			if err != nil && res == nil {
 				res = &ScanResult{Root: root, Done: true, Error: err.Error()}
 			}
+			// 只允许"当前最新 scanner"写结果;否则旧扫描(被重扫取代)的 canceled 结果会覆盖新结果
 			app.mu.Lock()
-			app.results[key] = res
+			if app.scanners[key] == sc {
+				app.results[key] = res
+			}
 			app.mu.Unlock()
 			// 快照(可选)
 			if loadSettings().Cache.Enabled && res.Tree != nil && res.Error == "" {
@@ -155,24 +160,46 @@ func handleScanStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	var totalBytes, totalFiles int64
 	running := false
+	phase := "done"
+	var topElapsed int64
 	for k := range keys {
 		entry := map[string]any{"root": k, "running": false, "done": false}
-		if sc, ok := app.scanners[k]; ok && sc.active.Load() {
+		sc, hasSc := app.scanners[k]
+		res, hasRes := app.results[k]
+		// 扫描进行中:读 scanner 实时计数器(此前只读上次快照,导致前端进度不动)
+		if hasSc && sc.active.Load() {
+			sb, sf := sc.scannedBytes.Load(), sc.scannedFiles.Load()
 			entry["running"] = true
+			entry["phase"] = "walk"
 			entry["currentPath"] = sc.currentPath.Load()
+			entry["scannedBytes"] = sb
+			entry["scannedFiles"] = sf
+			entry["elapsedMs"] = sc.elapsed().Milliseconds()
 			running = true
-		}
-		if res, ok := app.results[k]; ok {
+			phase = "walk"
+			if topElapsed == 0 {
+				topElapsed = entry["elapsedMs"].(int64)
+			}
+			totalBytes += sb
+			totalFiles += sf
+		} else if hasRes && res.Tree != nil {
+			// 扫描结束:用结果快照
 			entry["scannedBytes"] = res.ScannedBytes
 			entry["scannedFiles"] = res.ScannedFiles
-			totalBytes += res.ScannedBytes
-			totalFiles += res.ScannedFiles
 			if res.Done {
 				entry["done"] = true
 			}
 			if res.Error != "" {
 				entry["error"] = res.Error
 			}
+			if res.ElapsedMs > 0 {
+				entry["elapsedMs"] = res.ElapsedMs
+			}
+			if topElapsed == 0 {
+				topElapsed = res.ElapsedMs
+			}
+			totalBytes += res.ScannedBytes
+			totalFiles += res.ScannedFiles
 		}
 		roots = append(roots, entry)
 	}
@@ -180,6 +207,8 @@ func handleScanStatus(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(roots, func(i, j int) bool { return roots[i]["root"].(string) < roots[j]["root"].(string) })
 	writeJSON(w, map[string]any{
 		"running":      running,
+		"phase":        phase,
+		"elapsedMs":    topElapsed,
 		"roots":        roots,
 		"scannedBytes": totalBytes,
 		"scannedFiles": totalFiles,

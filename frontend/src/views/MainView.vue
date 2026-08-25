@@ -22,9 +22,18 @@ function usedPct(d) {
   return Math.round(((d.totalBytes - d.freeBytes) / d.totalBytes) * 100)
 }
 
+function fmtElapsed(ms) {
+  if (!ms) return ''
+  const s = Math.floor(ms / 1000)
+  if (s < 60) return `${s}s`
+  return `${Math.floor(s / 60)}m${s % 60}s`
+}
+
 async function onRescan() {
   rescanning.value = true
-  const paths = store.currentDisk ? [`${store.currentDisk.letter}:\\`] : undefined
+  // letter 已带冒号("C:"),剥掉再拼盘根,避免 "C::\" 畸形路径导致瞬间"扫完 0 文件"
+  const src = store.currentDisk
+  const paths = src ? [`${src.letter.replace(/:+$/, '')}:\\`] : undefined
   await startScan(paths)
   rescanning.value = false
   notify('已开始重新扫描', 'ok')
@@ -53,6 +62,18 @@ async function onCancelScan() {
 
 // 扫描状态供状态条使用
 const scanStatus = computed(() => store.scanStatus)
+
+// 任一扫描根出错(如根目录不可读) → 状态条必须把错误亮出来,否则用户看到的只有"就绪"
+const scanError = computed(() => {
+  const st = store.scanStatus
+  if (!st || !st.roots) return ''
+  for (const r of st.roots) {
+    if (r.error) return r.error
+  }
+  return ''
+})
+// 用户主动取消 ≠ 报错,单独给个"已取消"的温和提示
+const scanCanceled = computed(() => scanError.value === 'canceled')
 </script>
 
 <template>
@@ -98,8 +119,8 @@ const scanStatus = computed(() => store.scanStatus)
       </div>
 
       <div class="actions">
-        <button :disabled="rescanning" @click="onRescan">
-          {{ rescanning ? '扫描中…' : '重新扫描' }}
+        <button :disabled="store.scanning || rescanning" @click="onRescan">
+          {{ store.scanning || rescanning ? '扫描中…' : '重新扫描' }}
         </button>
         <button @click="aiTarget = currentRoot">AI 分析</button>
         <button @click="store.view = 'settings'">设置</button>
@@ -134,22 +155,31 @@ const scanStatus = computed(() => store.scanStatus)
     <!-- 底部状态条 -->
     <footer class="statusbar">
       <template v-if="scanStatus && scanStatus.running">
-        <span class="st-doing">扫描中 {{ scanStatus.phase || 'walk' }}:</span>
+        <span class="st-doing">扫描中:</span>
         <div class="prog-wrap">
-          <div class="prog" :style="{ width: (scanStatus.progressPct || 0) + '%' }" />
+          <div
+            class="prog"
+            :class="{ indet: !scanStatus.progressPct }"
+            :style="scanStatus.progressPct ? { width: scanStatus.progressPct + '%' } : {}"
+          />
         </div>
-        <span class="st-pct">{{ scanStatus.progressPct || 0 }}%</span>
-        <span class="st-bytes">已扫 {{ formatBytes(scanStatus.scannedBytes) }} · {{ scanStatus.scannedFiles || 0 }} 文件</span>
+        <span v-if="scanStatus.progressPct" class="st-pct">{{ scanStatus.progressPct }}%</span>
+        <span class="st-bytes">
+          已扫 {{ formatBytes(scanStatus.scannedBytes || 0) }} · {{ scanStatus.scannedFiles || 0 }} 文件
+        </span>
+        <span v-if="scanStatus.elapsedMs" class="st-elapsed">已 {{ fmtElapsed(scanStatus.elapsedMs) }}</span>
         <span class="st-path" :title="scanStatus.currentPath">{{ scanStatus.currentPath }}</span>
         <button class="cancel" @click="onCancelScan">取消</button>
       </template>
       <template v-else>
-        <span class="st-idle">就绪</span>
+        <span class="st-idle" v-if="!scanError">就绪</span>
+        <span v-if="scanCanceled" class="st-idle-dim">已取消扫描</span>
+        <span v-else-if="scanError" class="st-err" :title="scanError">⚠ 扫描出错: {{ scanError }}</span>
         <span
-          v-if="scanStatus && scanStatus.running === false && scanStatus.elapsedMs"
+          v-else-if="scanStatus && scanStatus.running === false && scanStatus.elapsedMs"
           class="st-idle-dim"
         >
-          上次扫描耗时 {{ (scanStatus.elapsedMs / 1000).toFixed(1) }}s
+          上次扫描耗时 {{ fmtElapsed(scanStatus.elapsedMs) }}
         </span>
         <span v-if="store.treeLoading" class="st-idle-dim">树加载中…</span>
       </template>
@@ -328,6 +358,26 @@ const scanStatus = computed(() => store.scanStatus)
   height: 100%;
   background: linear-gradient(90deg, #3d5a80, #5b9bd5);
   transition: width 0.4s;
+  width: 100%;
+}
+.prog.indet {
+  width: 40%;
+  background-image: linear-gradient(
+    90deg,
+    #3d5a80 25%,
+    #5b9bd5 50%,
+    #3d5a80 75%
+  );
+  background-size: 200% 100%;
+  animation: indent-stripes 1.1s linear infinite;
+}
+@keyframes indent-stripes {
+  0% {
+    background-position: 0 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
 }
 .st-pct {
   font-variant-numeric: tabular-nums;
@@ -353,5 +403,13 @@ const scanStatus = computed(() => store.scanStatus)
 }
 .st-idle-dim {
   color: var(--text-dim);
+}
+.st-err {
+  color: var(--orange);
+  flex: 0 0 auto;
+  max-width: 60%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 </style>

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // FileEntry 是目录下的一个直接文件(值类型,减少指针开销)。
@@ -58,13 +59,14 @@ type ExtStat struct {
 
 // ScanResult 一次扫描的产出。
 type ScanResult struct {
-	Root      string
-	Tree      *Node
-	Exts      map[string]*ExtStat
+	Root         string
+	Tree         *Node
+	Exts         map[string]*ExtStat
 	ScannedBytes int64
 	ScannedFiles int64
-	Done      bool
-	Error     string
+	Done         bool
+	Error        string
+	ElapsedMs    int64 // 扫描总耗时(供状态栏/缓存显示)
 }
 
 type scanner struct {
@@ -80,7 +82,17 @@ type scanner struct {
 	currentPath  atomic.Value // string
 	canceled     atomic.Bool
 	active       atomic.Bool
-	totalBytes   atomic.Int64 // 估算总字节,用于进度条
+	totalBytes   atomic.Int64 // 估算总字节,用于进度条(暂不启用)
+	startedAt    atomic.Int64 // unix nano,扫描启动时刻,用于 elapsed
+}
+
+// elapsed 返回扫描已耗时长;未开始/未记录时 0。
+func (s *scanner) elapsed() time.Duration {
+	st := s.startedAt.Load()
+	if st == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, st))
 }
 
 func newScanner(re *RuleEngine) *scanner {
@@ -112,7 +124,11 @@ func (s *scanner) scan(root string) (*ScanResult, error) {
 		Exts: s.exts,
 	}
 	var wg sync.WaitGroup
-	s.walkDir(result.Tree, sig, &wg, 0)
+	if err := s.walkDir(result.Tree, sig, &wg, 0); err != nil {
+		// 根目录都列不出来(<ReadDir 失败>)时,整个扫描毫无产出
+		// —— 必须把错误写进结果,否则 UI 会显示"成功扫完 0 文件",像"没反应"。
+		result.Error = "无法读取根目录 " + rootAbs + ": " + err.Error()
+	}
 	wg.Wait()
 
 	if err := s.collectRootStats(result.Tree, result); err != nil {
@@ -121,6 +137,7 @@ func (s *scanner) scan(root string) (*ScanResult, error) {
 	result.Done = !s.canceled.Load()
 	result.ScannedBytes = s.scannedBytes.Load()
 	result.ScannedFiles = s.scannedFiles.Load()
+	result.ElapsedMs = s.elapsed().Milliseconds()
 	if s.canceled.Load() {
 		result.Error = "canceled"
 	}
@@ -128,12 +145,27 @@ func (s *scanner) scan(root string) (*ScanResult, error) {
 	return result, nil
 }
 
-// walkDir 扫描单个目录;子目录并行,信号量控制并发。
-func (s *scanner) walkDir(node *Node, sig chan struct{}, wg *sync.WaitGroup, depth int) {
+// readDirBounded 带信号量读一个目录:槽必须盖住 os.ReadDir 本身,
+// 否则每个阻塞的系统调用独占一个 OS 线程,几十万子目录会打爆线程
+// (runtime: program exceeds 10000-thread limit / fatal error: thread exhaustion)。
+// 槽只覆盖"读这一目录"这个有界操作,读完立即还槽,再 spawn/join 子树 ——
+// 父子都在等槽时不会互相阻塞(一个槽必然被一个正在进行的读占用,且读一定会结束),无死锁。
+func (s *scanner) readDirBounded(path string, sig chan struct{}) ([]os.DirEntry, error) {
+	sig <- struct{}{} // 借槽
+	defer func() { <-sig }() // 还槽
+	return os.ReadDir(path)
+}
+
+// walkDir 扫描单个目录;子目录并行。并发上限限制"同时在读目录"的数(readDirBounded)。
+func (s *scanner) walkDir(node *Node, sig chan struct{}, wg *sync.WaitGroup, depth int) error {
 	pathNorm := normalizeGlobPath(node.Path)
-	entries, err := os.ReadDir(node.Path)
+	entries, err := s.readDirBounded(node.Path, sig)
 	if err != nil {
-		return
+		// 子目录读不出是常态(权限),静默跳过;只有根目录读到不了才上报
+		if depth == 0 {
+			return err
+		}
+		return nil
 	}
 	var childWG sync.WaitGroup
 	var childMu sync.Mutex
@@ -144,7 +176,7 @@ func (s *scanner) walkDir(node *Node, sig chan struct{}, wg *sync.WaitGroup, dep
 	}
 	for _, e := range entries {
 		if s.canceled.Load() {
-			return
+			return nil
 		}
 		name := e.Name()
 		full := filepath.Join(node.Path, name)
@@ -164,12 +196,10 @@ func (s *scanner) walkDir(node *Node, sig chan struct{}, wg *sync.WaitGroup, dep
 				}
 				continue
 			}
-			sig <- struct{}{}
 			wg.Add(1)
 			childWG.Add(1)
 			go func() {
 				defer func() {
-					<-sig
 					wg.Done()
 					childWG.Done()
 				}()
@@ -219,6 +249,7 @@ func (s *scanner) walkDir(node *Node, sig chan struct{}, wg *sync.WaitGroup, dep
 	if h, ok := s.rules.classify(pathNorm, node.Name, true, node.Size, node.Mtime); ok {
 		node.Grade, node.RuleID, node.Reason, node.Action = h.Grade, h.RuleID, h.Reason, h.Action
 	}
+	return nil
 }
 
 // addFile 处理一个普通文件:计数 + ext 统计 + 规则分级。
